@@ -4822,6 +4822,22 @@ class LazyConstantTest(jtu.JaxTestCase):
     self.assertEqual(lax.argmax(np.array([0., np.nan]), axis=0,
                                 index_dtype=np.int32), 1)
 
+  @parameterized.parameters([lax.argmin, lax.argmax])
+  def testArgMinMaxMultipleNaNsAndComplex(self, jax_fn):
+    # Multiple NaNs deterministically pick the first NaN index.
+    x_nan = np.array([1.0, np.nan, 3.0, np.nan], dtype=np.float32)
+    self.assertEqual(jax_fn(x_nan, axis=0, index_dtype=np.int32), 1)
+    # Complex lexicographic (real, imag) ordering, inf identities, and NaNs.
+    sign = 1 if jax_fn is lax.argmax else -1
+    for arr, expected in [
+        (np.array([1+2j, 3+1j, 3+2j, 3+2j], np.complex64), 2),
+        (np.array([-np.inf - 2j, -np.inf + 0j], np.complex64), 1),
+        (np.array([-np.inf - 2j, -np.inf - 1j], np.complex64), 1),
+        (np.array([1 + np.nan * 1j, 2 + 0j], np.complex64), 1),
+    ]:
+      self.assertEqual(
+          jax_fn(sign * arr, axis=0, index_dtype=np.int32), expected)
+
   unary_op_types = {}
   for r in lax_test_util.lax_ops():
     if r.nargs == 1:

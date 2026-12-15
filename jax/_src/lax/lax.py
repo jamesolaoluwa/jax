@@ -52,7 +52,7 @@ from jax._src import xla_bridge as xb
 from jax._src.abstract_arrays import array_types
 from jax._src.core import (Primitive, ShapedArray, abstract_token,
                            canonicalize_shape)
-from jax._src.custom_derivatives import custom_jvp
+from jax._src.custom_derivatives import custom_jvp, SymbolicZero
 from jax._src.errors import UnexpectedTracerError
 from jax._src.hashable_array import HashableArray
 from jax._src.interpreters import ad
@@ -4106,6 +4106,8 @@ def _get_prod_identity(dtype: DTypeLike) -> literals.TypedNdArray:
   return literals.TypedNdArray(np.array(1, dtype))
 
 def _get_max_identity(dtype: DTypeLike) -> literals.TypedNdArray:
+  if dtypes.issubdtype(dtype, np.complexfloating):
+    return literals.TypedNdArray(np.array(complex(-np.inf, -np.inf), dtype=dtype))
   if dtypes.issubdtype(dtype, np.inexact):
     return literals.TypedNdArray(
         np.array(
@@ -4121,6 +4123,8 @@ def _get_max_identity(dtype: DTypeLike) -> literals.TypedNdArray:
     raise ValueError(f"Unsupported dtype for max: {dtype}")
 
 def _get_min_identity(dtype: DTypeLike) -> literals.TypedNdArray:
+  if dtypes.issubdtype(dtype, np.complexfloating):
+    return literals.TypedNdArray(np.array(complex(np.inf, np.inf), dtype=dtype))
   if dtypes.issubdtype(dtype, np.inexact):
     return literals.TypedNdArray(
         np.array(
@@ -4190,14 +4194,34 @@ def reduce_prod(operand: ArrayLike, axes: Sequence[int]) -> Array:
   """
   return reduce_prod_p.bind(operand, axes=tuple(axes))
 
+def _gradient_convention_kw(gradient_convention: str) -> dict[str, Any]:
+  if gradient_convention not in ('distribute', 'first'):
+    raise ValueError(
+        f"Invalid {gradient_convention=}; expected 'distribute' or 'first'.")
+  # Omit default from primitive params to avoid breaking downstream lowering
+  # rules (e.g. Pallas) and jaxpr/HLO tests that do not accept extra kwargs.
+  return {} if gradient_convention == 'distribute' else {'gradient_convention': gradient_convention}
+
 def reduce_max(operand: ArrayLike, axes: Sequence[int], *,
-               out_sharding=None, reduction_order: Any = None) -> Array:
+               out_sharding=None, reduction_order: Any = None,
+               gradient_convention: str = 'distribute') -> Array:
   """Compute the maximum of elements over one or more array axes.
 
   Args:
     operand: array over which to compute maximum.
     axes: sequence of zero or more unique integers specifying the axes over
       which to reduce. Each entry must satisfy ``0 <= axis < operand.ndim``.
+    out_sharding: optional sharding for the output array.
+    reduction_order: optional reduction order specification.
+    gradient_convention: string specifying how gradients are computed when
+      multiple elements tie for the maximum value. Must be one of:
+
+      - ``'distribute'`` (default): distribute the gradient equally among all
+        tied maximum elements (each receiving ``1 / k`` of the incoming
+        gradient for ``k`` ties).
+      - ``'first'``: propagate the gradient only to the first maximum element
+        in row-major order of ``operand`` along ``axes`` (independent of the
+        order in which ``axes`` are listed; similar to :func:`jax.lax.argmax`).
 
   Returns:
     An array of the same dtype as ``operand``, with shape corresponding
@@ -4212,16 +4236,28 @@ def reduce_max(operand: ArrayLike, axes: Sequence[int], *,
   """
   out_sharding = canonicalize_sharding(out_sharding, 'reduce_max')
   return reduce_max_p.bind(operand, axes=tuple(axes), out_sharding=out_sharding,
-                           **_reduction_order_kw(reduction_order))
+                           **_reduction_order_kw(reduction_order),
+                           **_gradient_convention_kw(gradient_convention))
 
 def reduce_min(operand: ArrayLike, axes: Sequence[int], *,
-               out_sharding=None) -> Array:
+               out_sharding=None,
+               gradient_convention: str = 'distribute') -> Array:
   """Compute the minimum of elements over one or more array axes.
 
   Args:
     operand: array over which to compute minimum.
     axes: sequence of zero or more unique integers specifying the axes over
       which to reduce. Each entry must satisfy ``0 <= axis < operand.ndim``.
+    out_sharding: optional sharding for the output array.
+    gradient_convention: string specifying how gradients are computed when
+      multiple elements tie for the minimum value. Must be one of:
+
+      - ``'distribute'`` (default): distribute the gradient equally among all
+        tied minimum elements (each receiving ``1 / k`` of the incoming
+        gradient for ``k`` ties).
+      - ``'first'``: propagate the gradient only to the first minimum element
+        in row-major order of ``operand`` along ``axes`` (independent of the
+        order in which ``axes`` are listed; similar to :func:`jax.lax.argmin`).
 
   Returns:
     An array of the same dtype as ``operand``, with shape corresponding
@@ -4235,7 +4271,8 @@ def reduce_min(operand: ArrayLike, axes: Sequence[int], *,
       :func:`jax.lax.reduce_and`, :func:`jax.lax.reduce_or`, :func:`jax.lax.reduce_xor`.
   """
   out_sharding = canonicalize_sharding(out_sharding, 'reduce_min')
-  return reduce_min_p.bind(operand, axes=tuple(axes), out_sharding=out_sharding)
+  return reduce_min_p.bind(operand, axes=tuple(axes), out_sharding=out_sharding,
+                           **_gradient_convention_kw(gradient_convention))
 
 def reduce_or(operand: ArrayLike, axes: Sequence[int]) -> Array:
   """Compute the bitwise OR of elements over one or more array axes.
@@ -11135,11 +11172,10 @@ def _reduce_op_shape_rule(operand, *, axes, **_):
   axes = frozenset(axes)
   return tuple(d for i, d in enumerate(operand.shape) if i not in axes)
 
-def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, reduction_order=None):
+def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, **_):
   axes = frozenset(axes)
   natural_parts = tuple(s for i, s in enumerate(operand.sharding.spec.partitions)
                         if i not in axes)
-  del reduction_order
   if out_sharding is not None:
     assert isinstance(out_sharding, NamedSharding)
     if (forbidden_axes := config.no_collectives.value):
@@ -11280,6 +11316,66 @@ reduce_prod_p = standard_primitive(
 ad.primitive_jvps[reduce_prod_p] = _reduce_prod_jvp_rule
 batching.defreducer(reduce_prod_p)
 
+def _dim_as_index(dim, dtype):
+  return np.array(dim, dtype) if core.is_constant_dim(dim) else convert_element_type(core.dimension_as_value(dim), dtype)
+
+
+def _gather_at_reduced_index(operand: Array, arg_idx: Array,
+                             axes_sorted: tuple[int, ...]) -> Array:
+  kept_axes = tuple(i for i in range(operand.ndim) if i not in axes_sorted)
+  coords, rem_idx = [], arg_idx
+  for a in reversed(axes_sorted[1:]):
+    size = _dim_as_index(operand.shape[a], arg_idx.dtype)
+    coords.append(rem(rem_idx, size))
+    rem_idx = div(rem_idx, size)
+  coords = [expand_dims(c, (-1,)) for c in reversed([*coords, rem_idx])]
+  start_indices = coords[0] if len(coords) == 1 else concatenate(coords, arg_idx.ndim)
+  dnums = slicing.GatherDimensionNumbers(
+      offset_dims=(),
+      collapsed_slice_dims=axes_sorted,
+      start_index_map=axes_sorted,
+      operand_batching_dims=kept_axes,
+      start_indices_batching_dims=tuple(range(len(kept_axes))),
+  )
+  slice_sizes = tuple(0 if core.definitely_equal(d, 0) else 1 for d in operand.shape)
+  idx_s = typeof(arg_idx).sharding
+  out_sharding = idx_s if idx_s.mesh.explicit_axes else None
+  return slicing.gather(
+      operand, start_indices, dnums, slice_sizes=slice_sizes,
+      unique_indices=True, mode=slicing.GatherScatterMode.PROMISE_IN_BOUNDS,
+      out_sharding=out_sharding)
+
+
+@partial(custom_jvp,
+         nondiff_argnames=('axes_sorted', 'value_comparator', 'get_identity'))
+def _reduce_val_and_idx(
+    operand: Array,
+    axes_sorted: tuple[int, ...],
+    value_comparator: Callable[[Any, Any], Any],
+    get_identity: Callable[[DTypeLike], Any],
+) -> tuple[Array, Array]:
+  reduced_size = math.prod(operand.shape[a] for a in axes_sorted)
+  index_dtype = dtypes.canonicalize_dtype(
+      lax_utils.int_dtype_for_dim(reduced_size, signed=False))
+  return _compute_minmax_val_and_idx(
+      value_comparator, get_identity, operand,
+      axes=axes_sorted, index_dtype=index_dtype)
+
+
+@partial(_reduce_val_and_idx.defjvp, symbolic_zeros=True)
+def _reduce_val_and_idx_jvp(
+    axes_sorted, value_comparator, get_identity, primals, tangents
+):
+  (operand,), (g,) = primals, tangents
+  ans, arg_idx = _reduce_val_and_idx(
+      operand, axes_sorted, value_comparator, get_identity)
+  t_out = (SymbolicZero(core.typeof(ans).to_tangent_aval())
+           if type(g) is SymbolicZero else
+           _gather_at_reduced_index(g, arg_idx, axes_sorted))
+  return (ans, arg_idx), (
+      t_out, SymbolicZero(core.typeof(arg_idx).to_tangent_aval()))
+
+
 def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_order=None):
   # TODO(mattjj): an alternative is to use variadic reduce to compute the chosen
   # locations in a single pass (rather than comparing equality) and use a
@@ -11290,8 +11386,49 @@ def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_o
   counts = reduce_sum(location_indicators, axes)
   return div(reduce_sum(mul(g, location_indicators), axes), counts)
 
-def _reduce_max_ur_rule(operand, *, axes, out_sharding, reduction_order=None):
-  del reduction_order
+
+def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
+  ad.defjvp2(prim, _reduce_chooser_jvp_rule)
+  distribute_jvp = ad.primitive_jvps[prim]
+
+  def jvp_rule(primals, tangents, *, axes, out_sharding,
+               reduction_order=None, gradient_convention='distribute'):
+    if gradient_convention == 'distribute':
+      return distribute_jvp(
+          primals, tangents, axes=axes, out_sharding=out_sharding,
+          **_reduction_order_kw(reduction_order))
+    (operand,), (g,) = primals, tangents
+    bind_kwargs = dict(
+        axes=axes, out_sharding=out_sharding,
+        **_reduction_order_kw(reduction_order),
+        **_gradient_convention_kw(gradient_convention),
+    )
+    out_aval, _ = prim.abstract_eval(core.typeof(operand), **bind_kwargs)
+    if out_aval.sharding.spec.unreduced or getu(core.typeof(operand), kind=None)[0]:
+      raise NotImplementedError(
+          f"{prim.name} with gradient_convention='first' does not support "
+          "unreduced sharding under autodiff.")
+    if reduction_order is not None:
+      raise NotImplementedError(
+          f"{prim.name} with gradient_convention='first' does not support "
+          "reduction_order under autodiff.")
+    if not axes or any(core.definitely_equal(operand.shape[a], 0) for a in axes):
+      ans = prim.bind(operand, **bind_kwargs)
+      if not axes:
+        return ans, pjit.reshard(g, out_sharding) if out_sharding is not None else g
+      return ans, ad_util.p2tz(ans)
+    axes_sorted = tuple(sorted(axes))
+    ans, arg_idx = _reduce_val_and_idx(
+        operand, axes_sorted, value_comparator, get_identity)
+    t_out = _gather_at_reduced_index(g, arg_idx, axes_sorted)
+    if out_sharding is not None:
+      ans = pjit.reshard(ans, out_sharding)
+      t_out = pjit.reshard(t_out, out_sharding)
+    return ans, t_out
+
+  ad.primitive_jvps[prim] = jvp_rule
+
+def _reduce_max_ur_rule(operand, *, axes, out_sharding, **_):
   out_unreduced, kind = _reduce_op_unreduced_rule(
       operand, axes, out_sharding, UnreducedKind.max, 'reduce_max')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_max')
@@ -11302,14 +11439,14 @@ reduce_max_p = standard_primitive(
     sharding_rule=_reduce_op_sharding_rule_with_out_sharding,
     vma_rule=partial(core.standard_vma_rule, 'reduce_max'),
     ur_rule=_reduce_max_ur_rule)
-ad.defjvp2(reduce_max_p, _reduce_chooser_jvp_rule)
+_def_reduce_chooser_jvp(reduce_max_p, gt, _get_max_identity)
 batching.fancy_primitive_batchers[reduce_max_p] = partial(
     _reduce_op_batcher, reduce_max_p)
 reduce_max_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_max_p.to_lojax = partial(_reduce_op_to_lojax, reduce_max_p)  # type: ignore
 
 
-def _reduce_min_ur_rule(operand, *, axes, out_sharding):
+def _reduce_min_ur_rule(operand, *, axes, out_sharding, **_):
   out_unreduced, kind = _reduce_op_unreduced_rule(
       operand, axes, out_sharding, UnreducedKind.min, 'reduce_min')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_min')
@@ -11320,7 +11457,7 @@ reduce_min_p = standard_primitive(
     sharding_rule=_reduce_op_sharding_rule_with_out_sharding,
     vma_rule=partial(core.standard_vma_rule, 'reduce_min'),
     ur_rule=_reduce_min_ur_rule)
-ad.defjvp2(reduce_min_p, _reduce_chooser_jvp_rule)
+_def_reduce_chooser_jvp(reduce_min_p, lt, _get_min_identity)
 batching.defreducer(reduce_min_p)
 reduce_min_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_min_p.to_lojax = partial(_reduce_op_to_lojax, reduce_min_p)  # type: ignore
@@ -11356,32 +11493,55 @@ class _ArgMinMaxReducer:
     # fingerprint calculation in the compilation cache.
     return f'_ArgMinMaxReducer({self._value_comparator.__name__})'
 
+  def _cmp_and_tie(self, a, b):
+    wins = self._value_comparator(a, b)
+    tie = eq(a, b)
+    if dtypes.issubdtype(a.dtype, np.inexact):
+      a_nan, b_nan = ne(a, a), ne(b, b)
+      wins = bitwise_and(bitwise_not(b_nan), bitwise_or(a_nan, wins))
+      tie = bitwise_or(bitwise_and(a_nan, b_nan), tie)
+    return wins, tie
+
   def __call__(self, op_val_index, acc_val_index):
     op_val, op_index = op_val_index
     acc_val, acc_index = acc_val_index
-    # Pick op_val if Lt (for argmin) or if NaN
-    pick_op_val = bitwise_or(self._value_comparator(op_val, acc_val),
-                             ne(op_val, op_val))
-    # If x and y are not NaN and x = y, then pick the first
-    pick_op_index = bitwise_or(pick_op_val,
-                               bitwise_and(eq(op_val, acc_val),
-                                           lt(op_index, acc_index)))
-    return (select(pick_op_val, op_val, acc_val),
-            select(pick_op_index, op_index, acc_index))
+    if dtypes.issubdtype(op_val.dtype, np.complexfloating):
+      r_wins, r_tie = self._cmp_and_tie(real(op_val), real(acc_val))
+      i_wins, i_tie = self._cmp_and_tie(imag(op_val), imag(acc_val))
+      op_wins = bitwise_or(r_wins, bitwise_and(r_tie, i_wins))
+      is_tie = bitwise_and(r_tie, i_tie)
+    else:
+      op_wins, is_tie = self._cmp_and_tie(op_val, acc_val)
+    pick_op = bitwise_or(op_wins, bitwise_and(is_tie, lt(op_index, acc_index)))
+    return select(pick_op, op_val, acc_val), select(pick_op, op_index, acc_index)
+
+def _compute_minmax_val_and_idx(
+    value_comparator, get_identity, operand, *, axes, index_dtype):
+  operand_aval = core.typeof(operand)
+  indices = broadcasted_iota(index_dtype, operand.shape, axes[0],
+                             out_sharding=operand_aval.sharding)
+  for a in axes[1:]:
+    indices = add(
+        mul(indices, _dim_as_index(operand.shape[a], index_dtype)),
+        broadcasted_iota(index_dtype, operand.shape, a,
+                         out_sharding=operand_aval.sharding),
+    )
+  indices = core.pvary(indices, tuple(operand_aval.mat.varying))
+  init_val = _convert_element_type(
+      get_identity(operand.dtype), operand.dtype,
+      weak_type=operand_aval.weak_type)
+  return tuple(reduce(
+      [operand, indices],
+      [init_val, np.array(0, index_dtype)],
+      _ArgMinMaxReducer(value_comparator),
+      axes,
+  ))
 
 def _compute_argminmax(value_comparator, get_identity,
                        operand, *, index_dtype, axes):
-  # value_comparator is either lax.lt (for argmin) or lax.gt
-  # get_identity(operand.dtype) is inf for argmin or -inf for argmax
-  axis, = axes
-  indices = broadcasted_iota(
-      index_dtype, np.shape(operand), axis,
-      out_sharding=operand.aval.sharding)
-  res = reduce([operand, indices],
-               [get_identity(operand.dtype), np.array(0, index_dtype)],
-               _ArgMinMaxReducer(value_comparator),
-               axes)
-  return res[1]
+  return _compute_minmax_val_and_idx(
+      value_comparator, get_identity, operand,
+      axes=axes, index_dtype=index_dtype)[1]
 
 argmin_p = standard_primitive(_argminmax_shape_rule, _argminmax_dtype_rule,
                               'argmin', weak_type_rule=_strip_weak_type,
@@ -11605,13 +11765,13 @@ def _reduce_xor_collective_rule(in_avals, out_avals, *, axes):
   return _reduce_collective_rule(
       parallel._pxor, None, in_avals, out_avals, axes)
 
-def _reduce_min_collective_rule(in_avals, out_avals, *, axes, out_sharding):
+def _reduce_min_collective_rule(in_avals, out_avals, *, axes, out_sharding, **_):
   from jax._src.lax import parallel
   return _reduce_collective_rule(
       parallel.pmin, parallel.pmin_scatter, in_avals, out_avals, axes,
       per_shard_params={'out_sharding': None})
 
-def _reduce_max_collective_rule(in_avals, out_avals, *, axes, out_sharding, reduction_order=None):
+def _reduce_max_collective_rule(in_avals, out_avals, *, axes, out_sharding, **_):
   from jax._src.lax import parallel
   return _reduce_collective_rule(
       parallel.pmax, parallel.pmax_scatter, in_avals, out_avals, axes,
