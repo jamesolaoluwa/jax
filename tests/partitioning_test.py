@@ -1886,6 +1886,26 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertIn('sdy.manual_computation', lowered_iota)
     self.assertNotIn('4x6xui64', lowered_iota)
     self.assertNotIn('0xui', lowered_iota)
+    self.assertNotIn('shift_right_logical', lowered_iota)
+
+    def replicated_iota():
+      return prng.iota_2x32_shape((4, 6))
+
+    @jax.jit
+    def short_spec_iota():
+      return prng.iota_2x32_shape((4, 6), out_sharding=P('x'))
+
+    replicated = jax.jit(replicated_iota)
+    manual = jax.jit(jax.shard_map(replicated_iota, out_specs=P()))
+    with mesh.jax_partitioning(False):
+      expected = replicated()
+    self.assertNotIn('4x6xui64', replicated.lower().as_text())
+    self.assertNotIn('4x6xui64', manual.lower().as_text())
+    self.assertArraysEqual(replicated(), expected)
+    short_out = short_spec_iota()
+    self.assertEqual(short_out[1].sharding, NamedSharding(mesh, P('x', None)))
+    self.assertArraysEqual(short_out, expected)
+    self.assertArraysEqual(manual(), expected)
 
     @jax.jit
     def f(k):
@@ -1940,15 +1960,16 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
         return prng.iota_2x32_shape(s, out_sharding=P('x', None, None))
 
       @jax.jit
-      def per_shard_iota():
-        return prng._per_shard_iota_2x32(
-            (1, 2, 3), s, [jnp.int32(1), None, None])
+      def large_iota_slice():
+        hi, lo = prng.iota_2x32_shape(s, out_sharding=P('x', None, None))
+        return hi[:, :2, :3], lo[:, :2, :3]
 
       self.assertNotIn('mulhi', large_iota.lower().as_text())
-      hi, lo = per_shard_iota()
+      hi, lo = large_iota_slice()
+      g0 = np.arange(4, dtype=np.uint64)[:, None, None]
       g1 = np.arange(2, dtype=np.uint64)[None, :, None]
       g2 = np.arange(3, dtype=np.uint64)[None, None, :]
-      idx = np.uint64(s[1] * s[2]) + g1 * np.uint64(s[2]) + g2
+      idx = g0 * np.uint64(s[1] * s[2]) + g1 * np.uint64(s[2]) + g2
       self.assertArraysEqual(hi, np.uint32(idx >> 32))
       self.assertArraysEqual(lo, np.uint32(idx & 0xFFFFFFFF))
 
